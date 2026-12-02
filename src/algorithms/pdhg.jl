@@ -134,7 +134,9 @@ end
 """
     dual_update(y, σ, Ax, lc, uc)
 
-Dual PDHG step `y - σ Ax - σ clamp(y / σ - Ax, -uc, -lc)` of one entry.
+Dual PDHG step `y - σ Ax - σ clamp(y / σ - Ax, -uc, -lc)` of one entry, for a constraint
+`lc ≤ (A x)ᵢ ≤ uc` with multiplier `y`, dual step size `σ` and `Ax` the entry of
+`A * (2xp - x)`. For an equality constraint, this is `y + σ (lc - Ax)`.
 """
 @inline dual_update(y, σ, Ax, lc, uc) = y - σ * Ax - σ * clamp(inv(σ) * y - Ax, -uc, -lc)
 

@@ -160,6 +160,26 @@ same(sol1, sol2) = sol1.x == sol2.x && sol1.y == sol2.y
     @test_throws ArgumentError nbvar(p)
 end
 
+@testset "Kernels for the methods of a problem type" begin
+    kernels = (
+        :dual_update, :reduced_cost_rule, :proj_multiplier, :proj_multiplier_active,
+        :safeprod_left, :positive_part, :negative_part, :combine, :colnorm!!, :colsum!!,
+        :masked_broadcast!, :masked_copyto!, :power_method_norm!,
+        :Scratch, :StepSizes, :StepSizeParameters, :BatchedNumber,
+    )
+    @static if VERSION >= v"1.11"
+        @test all(name -> Base.ispublic(CoolPDLP, name), kernels)
+    end
+    @test all(name -> haskey(Docs.meta(CoolPDLP), Docs.Binding(CoolPDLP, name)), kernels)
+    @test CoolPDLP.dual_update(1.0, 0.5, 2.0, 3.0, 3.0) == 1.0 + 0.5 * (3.0 - 2.0)
+    @test CoolPDLP.positive_part(-2.0) == 0.0
+    @test CoolPDLP.negative_part(-2.0) == 2.0
+    @test CoolPDLP.safeprod_left(Inf, 0.0) == 0.0
+    @test CoolPDLP.reduced_cost_rule(ActiveBounds())(1.5, 0.0, 0.0, Inf) == 1.5
+    @test CoolPDLP.reduced_cost_rule(ActiveBounds())(1.5, 1.0, 0.0, Inf) == 0.0
+    @test CoolPDLP.reduced_cost_rule(FiniteBounds())(1.5, 1.0, 0.0, Inf) == 1.5
+end
+
 @testset "Defaults of the optional accessors" begin
     p = random_equality_lp(StableRNG(0), 4, 7)
     @test CoolPDLP.objective_constant(p) === 0.0

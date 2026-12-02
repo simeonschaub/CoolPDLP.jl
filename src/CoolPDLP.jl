@@ -75,6 +75,10 @@ export instance, nbinstances, isbatched
 @public primal_residual!, dual_residual!, constraint_bound_norm!!, objective_norm!!
 @public primal_objective!!, dual_objective!!
 @public averaged_pdhg_update!, halpern_pdhg_update!
+@public Scratch, StepSizes, StepSizeParameters, BatchedNumber
+@public dual_update, reduced_cost_rule, proj_multiplier, proj_multiplier_active
+@public safeprod_left, positive_part, negative_part, combine
+@public colnorm!!, colsum!!, masked_broadcast!, masked_copyto!, power_method_norm!
 @public operator_norm, primal_weight_init, primal_step_norm!!, dual_step_norm!!
 @public original_solution, perform_conversion, require_default_preprocessing
 export PrimalDualSolution

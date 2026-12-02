@@ -172,7 +172,18 @@ function colsum!!(dest::AbstractVector{K}, m::AbstractMatrix) where {K}
     return dest
 end
 
+"""
+    positive_part(a)
+
+Return `max(a, 0)`: the part of a multiplier `a = a⁺ - a⁻` that pairs with a lower bound.
+"""
 @inline positive_part(a::Number) = max(a, zero(a))
+
+"""
+    negative_part(a)
+
+Return `max(-a, 0)`: the part of a multiplier `a = a⁺ - a⁻` that pairs with an upper bound.
+"""
 @inline negative_part(a::Number) = -min(a, zero(a))
 
 @inline function safe(x::T) where {T <: AbstractFloat}

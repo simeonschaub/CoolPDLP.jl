@@ -38,6 +38,45 @@ function CoolPDLP.pdhg_update!(
     return sol
 end
 
+"`EqualityLP` with its own residuals, norms and objectives for the KKT errors."
+struct ResidualLP{T, P <: EqualityLP{T}} <: AbstractMILP{T}
+    lp::P
+end
+for f in (
+        :nbvar, :nbcons, :objective_vector, :variable_lower, :variable_upper,
+        :constraint_lower, :constraint_upper,
+    )
+    @eval CoolPDLP.$f(p::ResidualLP) = CoolPDLP.$f(p.lp)
+end
+CoolPDLP.mul_A!(out, p::ResidualLP, x) = mul_A!(out, p.lp, x)
+CoolPDLP.mul_At!(out, p::ResidualLP, y) = mul_At!(out, p.lp, y)
+function CoolPDLP.primal_residual!(out, sol::PrimalDualSolution, p::ResidualLP)
+    mul!(out, p.lp.A, sol.x)
+    out .-= p.lp.b
+    return out
+end
+function CoolPDLP.dual_residual!(
+        out, z, sol::PrimalDualSolution, p::ResidualLP{T}, rule::CoolPDLP.BoundMultiplier,
+    ) where {T}
+    mul!(out, transpose(p.lp.A), sol.y)
+    multiplier = CoolPDLP.reduced_cost_rule(rule)
+    @. out = p.lp.c - out
+    @. z = multiplier(out, sol.x, zero(T), T(Inf))
+    @. out = out - z
+    return out
+end
+CoolPDLP.constraint_bound_norm!!(dest, _, p::ResidualLP, ::L2Norm) = oftype(dest, norm(p.lp.b))
+CoolPDLP.constraint_bound_norm!!(dest, _, p::ResidualLP, ::LInfNorm) = oftype(dest, norm(p.lp.b, Inf))
+CoolPDLP.objective_norm!!(dest, _, p::ResidualLP, ::L2Norm) = oftype(dest, norm(p.lp.c))
+CoolPDLP.objective_norm!!(dest, _, p::ResidualLP, ::LInfNorm) = oftype(dest, norm(p.lp.c, Inf))
+# the bounds `x ≥ 0` contribute nothing to the dual objective
+function CoolPDLP.dual_objective!!(dest, ::Scratch, sol::PrimalDualSolution, _, p::ResidualLP)
+    return oftype(dest, dot(p.lp.b, sol.y))
+end
+function CoolPDLP.primal_objective!!(dest, ::Scratch, sol::PrimalDualSolution, p::ResidualLP)
+    return oftype(dest, dot(p.lp.c, sol.x))
+end
+
 same(sol1, sol2) = sol1.x == sol2.x && sol1.y == sol2.y
 
 @testset "Missing methods are reported" begin
@@ -126,6 +165,26 @@ end
     @test_throws "asks for values of type Float32 but `EqualityLP` holds Float64" perform_conversion(
         p, params(Float32, nothing)
     )
+end
+
+@testset "Residuals, norms and objectives of the KKT errors" begin
+    rng = StableRNG(5)
+    @testset "$T iterates, $K errors, $norm, $rule" for (T, K) in
+            ((Float64, Float64), (Float32, Float32), (Float32, Float64)),
+            norm in (L2Norm(), LInfNorm()), rule in (FiniteBounds(), ActiveBounds())
+        lp = random_equality_lp(StableRNG(0), 8, 15)
+        lp = EqualityLP(map(a -> T.(a), (lp.c, lp.A, lp.b, lp.t, lp.s))...)
+        p = ResidualLP(lp)
+        sol = PrimalDualSolution(T.(rand(rng, 15) .* (rand(rng, 15) .< 0.5)), randn(rng, T, 8))
+        err = kkt_errors!(KKTErrors(K, sol), Scratch(K, sol), sol, p, norm, rule)
+        err_ref = kkt_errors!(KKTErrors(K, sol), Scratch(K, sol), sol, lp, norm, rule)
+        # the test type rounds its objectives and norms to `T` before they are converted to `K`
+        @test err ≈ err_ref rtol = sqrt(eps(T))
+        @test err.gap isa K
+        @test err.primal isa K
+        @test !iszero(err.primal)
+        @test !iszero(err.dual)
+    end
 end
 
 @testset "Update steps with diagonal step sizes" begin

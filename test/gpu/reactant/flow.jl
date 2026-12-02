@@ -79,8 +79,6 @@ end
 CoolPDLP.nbvar(p::FlowLP) = length(p.tail)
 CoolPDLP.nbcons(p::FlowLP) = length(p.supply)
 CoolPDLP.objective_vector(p::FlowLP) = p.cost
-# TODO: every row is an equality and every lower bound is zero, but the solver's
-# projections and KKT errors handle them as general two-sided bounds
 CoolPDLP.variable_lower(::FlowLP{T}) where {T} = zero(T)
 CoolPDLP.variable_upper(p::FlowLP) = p.capacity
 CoolPDLP.constraint_lower(p::FlowLP) = p.supply
@@ -112,6 +110,22 @@ function CoolPDLP.mul_At!(out, p::FlowLP, y)
     Aty = scaled_y[p.tail, :] .- scaled_y[p.head, :]  # a `stablehlo.gather` under Reactant
     out .= reshape(Aty, size(out)) .* CoolPDLP.column_scaling(p)
     return out
+end
+
+# every row is an equality: the primal residual needs no projection onto `[lc, uc]`
+function CoolPDLP.primal_residual!(out, sol::PrimalDualSolution, p::FlowLP)
+    CoolPDLP.mul_A!(out, p, sol.x)
+    @. out = (out - p.supply) / p.row_scale
+    return out
+end
+
+# equality rows and zero lower bounds: the dual objective is `supplyᵀy - capacityᵀz⁻`
+function CoolPDLP.dual_objective!!(
+        dest, scratch::CoolPDLP.Scratch, sol::PrimalDualSolution, z, p::FlowLP,
+    )
+    by = CoolPDLP.colsum!!(dest, @. scratch.y = p.supply * sol.y)
+    uz = CoolPDLP.colsum!!(scratch.e2, @. scratch.z = p.capacity * CoolPDLP.negative_part(z))
+    return CoolPDLP.broadcast!!(-, dest, by, uz)
 end
 
 # The batch solves the instance with its costs and with the costs in reverse order. The

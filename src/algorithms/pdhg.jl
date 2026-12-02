@@ -65,7 +65,7 @@ function initialize(
     ω = batched_expand(sol.x, one(T))
     step_sizes = StepSizes(; η, ω)
     K = algo.generic.kkt_type
-    scratch = Scratch(K, sol)
+    scratch = Scratch(K, sol, milp)
     # the error history is seeded with the starting point, so its errors must be filled already
     err = KKTErrors(K, sol)
     kkt_errors!(err, scratch, sol, milp, termination_rule(algo)...)

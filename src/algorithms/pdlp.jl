@@ -88,7 +88,7 @@ function initialize(
     ω = batched_expand(sol.x, primal_weight_init(milp, algo.step_size))
     step_sizes = StepSizes(; η, ω)
     K = algo.generic.kkt_type
-    scratch = Scratch(K, sol)
+    scratch = Scratch(K, sol, milp)
     iteration = IterationCounter(0, 0, 0)
     restart_stats = RestartStats(K, sol)
     # The error history is seeded with the starting point, and `restart_check!` reads the errors

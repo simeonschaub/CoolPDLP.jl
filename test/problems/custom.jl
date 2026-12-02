@@ -32,10 +32,17 @@ function CoolPDLP.pdhg_update!(
     (; c, A, b, t, s) = p.lp
     (; x, y) = sol
     τ, σ = step_sizes.η / step_sizes.ω, step_sizes.η * step_sizes.ω
-    xp = max.(x .- τ .* t .* (c .- transpose(A) * y), 0)
-    y .+= σ .* s .* (b .- A * (2 .* xp .- x))
+    (; xp, At_y, A_xdiff) = scratch.extra
+    mul!(At_y, transpose(A), y)
+    @. xp = max(x - τ * t * (c - At_y), 0)
+    mul!(A_xdiff, A, (@. x = 2xp - x))
+    @. y += σ * s * (b - A_xdiff)
     x .= xp
     return sol
+end
+function CoolPDLP.Scratch(::Type{K}, sol::PrimalDualSolution, ::FusedLP) where {K}
+    extra = (; xp = similar(sol.x), At_y = similar(sol.x), A_xdiff = similar(sol.y))
+    return Scratch(K, sol; extra)
 end
 
 "`EqualityLP` with its own residuals, norms and objectives for the KKT errors."
@@ -323,10 +330,14 @@ end
         sol0 = PrimalDualSolution(p)
         state = initialize(p, copy(sol0), algo; starting_time = time())
         (; step_sizes, scratch) = state
+        @test scratch.extra === nothing
+        scratch_fused = Scratch(Float64, sol0, fused)
+        @test scratch_fused.extra.A_xdiff isa Vector{Float64}
+        @test CoolPDLP.instance(scratch_fused, 1).extra === scratch_fused.extra
         sol, sol_fused = copy(sol0), copy(sol0)
         for _ in 1:20
             pdhg_update!(sol, scratch, step_sizes, p, true)
-            pdhg_update!(sol_fused, scratch, step_sizes, fused, true)
+            pdhg_update!(sol_fused, scratch_fused, step_sizes, fused, true)
         end
         @test !iszero(sol.x)
         @test sol_fused.x ≈ sol.x

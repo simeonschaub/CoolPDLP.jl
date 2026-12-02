@@ -292,16 +292,69 @@ Apply preconditioning, type conversion and device transfer to `milp_init` and `s
 Return a tuple `(milp, sol)`, where `milp` is the problem that [`initialize`](@ref) and
 [`solve!`](@ref) work on and `sol` the starting point in its variables.
 
-A subtype of [`AbstractMILP`](@ref) other than [`MILP`](@ref) must define its own method: the
-preconditioning stages of `algo.preconditioning` read the entries of a stored matrix. The
-method chooses the scaling of the problem, reports it through [`row_scaling`](@ref),
+For a [`MILP`](@ref), the stages of `algo.preconditioning` scale the stored matrix, and
+`algo.conversion` sets its float, index and matrix types and its backend.
+
+For any other [`AbstractMILP`](@ref), these stages do not apply: the method checks with
+[`require_default_preprocessing`](@ref) that `algo` does not ask for them, then converts the
+problem and the starting point with [`perform_conversion`](@ref), which keeps the float type
+and moves the arrays to the backend. A problem type with a preconditioner of its own defines a
+method that builds the scaled problem and reports the scaling through [`row_scaling`](@ref),
 [`column_scaling`](@ref), [`bound_scaling`](@ref) and [`objective_scaling`](@ref) when the
-iterations run in scaled variables, and can move the problem and the starting point to the
-device with [`perform_conversion`](@ref).
+iterations run in scaled variables. Unless that method reads the preconditioning parameters of
+`algo`, it should call [`require_default_preprocessing`](@ref) too.
 """
-function preprocess(milp::AbstractMILP, ::PrimalDualSolution, ::Algorithm)
-    return missing_hook(preprocess, milp)
+function preprocess(milp::AbstractMILP, sol::PrimalDualSolution, algo::Algorithm)
+    require_default_preprocessing(milp, algo)
+    return perform_conversion(milp, algo.conversion), perform_conversion(sol, algo.conversion)
 end
+
+"""
+    require_default_preprocessing(milp, algo)
+
+Throw an `ArgumentError` if `algo` was built with preconditioning parameters, an index type or
+a matrix type other than the defaults of its algorithm, and return `nothing` otherwise.
+
+These settings describe how a [`MILP`](@ref) is scaled and stored. A problem type that does not
+read them calls this function in its method of [`preprocess`](@ref), so that a setting which
+would have no effect is reported instead of ignored. The defaults are those of `A(T)` and of
+`Algorithm{A}(T)` for an `Algorithm{A}` with float type `T`, e.g. `PDLP(Float32)`.
+"""
+function require_default_preprocessing(milp::AbstractMILP, algo::Algorithm)
+    ignored = ignored_preprocessing(algo)
+    isempty(ignored) && return nothing
+    throw(
+        ArgumentError(
+            "`$(nameof(typeof(milp)))` does not use the following settings of the algorithm, which describe the preconditioning and the storage of a `MILP`: $(join(ignored, ", ")). Leave them at their defaults."
+        )
+    )
+end
+
+"""
+    ignored_preprocessing(algo)
+
+List, as strings `name = value`, the preconditioning parameters and the index and matrix types
+of `algo` that differ from the defaults of its algorithm.
+"""
+function ignored_preprocessing(algo::Algorithm{A}) where {A}
+    (; conversion, preconditioning) = algo
+    T, Ti, M = conversion_types(conversion)
+    defaults = (A(T), Algorithm{A}(T))
+    ignored = String[]
+    if !any(d -> d.preconditioning == preconditioning, defaults)
+        reference = first(defaults).preconditioning
+        for name in fieldnames(typeof(preconditioning))
+            value = getfield(preconditioning, name)
+            isequal(value, getfield(reference, name)) || push!(ignored, "$name = $value")
+        end
+    end
+    _, Ti0, M0 = conversion_types(first(defaults).conversion)
+    Ti === Ti0 || push!(ignored, "index type $Ti")
+    M === M0 || push!(ignored, "matrix type $M")
+    return ignored
+end
+
+conversion_types(::ConversionParameters{T, Ti, M}) where {T, Ti, M} = (T, Ti, M)
 
 function preprocess(
         milp_init_cpu::MILP,

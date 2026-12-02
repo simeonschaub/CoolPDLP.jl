@@ -76,7 +76,7 @@ export instance, nbinstances, isbatched
 @public primal_objective!!, dual_objective!!
 @public averaged_pdhg_update!, halpern_pdhg_update!
 @public operator_norm, primal_weight_init, primal_step_norm!!, dual_step_norm!!
-@public original_solution, perform_conversion
+@public original_solution, perform_conversion, require_default_preprocessing
 export PrimalDualSolution
 
 export preprocess, initialize, solve, solve!

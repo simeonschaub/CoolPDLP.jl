@@ -157,7 +157,6 @@ end
 function CoolPDLP.PrimalDualSolution(p::EqualityLP)
     return PrimalDualSolution(zero(p.c), zero(p.b))
 end
-CoolPDLP.preprocess(p::EqualityLP, sol::PrimalDualSolution, ::CoolPDLP.Algorithm) = (p, sol)
 function Adapt.adapt_structure(to, p::EqualityLP)
     return EqualityLP(map(a -> Adapt.adapt(to, a), (p.c, p.A, p.b, p.t, p.s))...)
 end

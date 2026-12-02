@@ -106,7 +106,6 @@ CoolPDLP.primal_step_norm!!(dest::Number, Δx, p::FusedStepLP) = CoolPDLP.primal
 CoolPDLP.dual_step_norm!!(dest::Number, Δy, p::FusedStepLP) = CoolPDLP.dual_step_norm!!(dest, Δy, p.lp)
 CoolPDLP.primal_update!(xp, x, At_y, τ, p::FusedStepLP) = primal_update!(xp, x, At_y, τ, p.lp)
 CoolPDLP.dual_update!(y, A_xdiff, σ, p::FusedStepLP, active::Bool) = dual_update!(y, A_xdiff, σ, p.lp, active)
-CoolPDLP.preprocess(p::FusedStepLP, sol::PrimalDualSolution, ::CoolPDLP.Algorithm) = (p, sol)
 
 "The PDHG image of `(x, y)` for an `EqualityLP`, as new arrays."
 function pdhg_image(lp::EqualityLP, x, y, step_sizes::StepSizes)
@@ -157,7 +156,6 @@ same(sol1, sol2) = sol1.x == sol2.x && sol1.y == sol2.y
     end
     @test_throws "`mul_A!` is not implemented for `EmptyLP`" mul_A!(zeros(1), p, zeros(2))
     @test_throws "`mul_At!` is not implemented for `EmptyLP`" mul_At!(zeros(2), p, zeros(1))
-    @test_throws "`preprocess` is not implemented for `EmptyLP`" preprocess(p, sol, PDLP())
     @test_throws "must define it" solve(p, sol, PDLP())
     @test_throws ArgumentError nbvar(p)
 end
@@ -219,6 +217,31 @@ end
     @test sol.y == zeros(5)
     fused = FusedLP(random_equality_lp(StableRNG(1), 5, 8))
     @test_throws "define `PrimalDualSolution(::FusedLP)`" PrimalDualSolution(fused)
+end
+
+@testset "Preprocessing without a method of the problem type" begin
+    p = random_equality_lp(StableRNG(0), 4, 7)
+    sol = PrimalDualSolution(p)
+    @testset "$(nameof(typeof(algo)))" for algo in (PDHG(), PDLP(), HPDLP(), CoolPDLP.Algorithm{PDLP}())
+        p_out, sol_out = preprocess(p, sol, algo)
+        @test p_out === p
+        @test sol_out.x == sol.x
+        @test sol_out.y == sol.y
+    end
+    p_jl, sol_jl = preprocess(p, sol, PDLP(; backend = JLBackend()))
+    @test p_jl.A isa JLArray{Float64}
+    @test sol_jl.x isa JLArray{Float64}
+    @test_throws "`EqualityLP` does not use the following settings of the algorithm" preprocess(
+        p, sol, PDLP(; ruiz_iter = 3)
+    )
+    @test_throws "ruiz_iter = 3, curtis_reid_iter = 5. Leave them at their defaults." preprocess(
+        p, sol, PDLP(; ruiz_iter = 3, curtis_reid_iter = 5)
+    )
+    @test_throws "index type Int32, matrix type" solve(
+        p, PDLP(Float64, Int32, CoolPDLP.GPUSparseMatrixCSR)
+    )
+    @test_throws "asks for values of type Float32 but `EqualityLP` holds Float64" solve(p, PDLP(Float32))
+    @test CoolPDLP.require_default_preprocessing(p, HPDLP(; termination_reltol = 1.0e-8)) === nothing
 end
 
 @testset "Conversion" begin

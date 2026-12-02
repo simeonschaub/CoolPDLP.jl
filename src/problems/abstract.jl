@@ -21,8 +21,11 @@ The algorithms never read the fields of a problem. They only call
 - the steps built on them, each of which can be specialized on its own:
   [`preprocess`](@ref), [`operator_norm`](@ref), [`primal_weight_init`](@ref),
   [`pdhg_update!`](@ref), [`primal_update!`](@ref), [`dual_update!`](@ref),
-  [`kkt_errors!`](@ref), [`primal_step_norm!!`](@ref), [`dual_step_norm!!`](@ref) and
-  [`original_solution`](@ref).
+  [`averaged_pdhg_update!`](@ref), [`halpern_pdhg_update!`](@ref), [`kkt_errors!`](@ref) and
+  the residual, norm and objective functions it calls, [`primal_step_norm!!`](@ref),
+  [`dual_step_norm!!`](@ref) and [`original_solution`](@ref).
+
+[`check_problem_interface`](@ref) verifies the properties that these methods must keep.
 """
 abstract type AbstractMILP{T <: Number} end
 

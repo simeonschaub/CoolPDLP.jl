@@ -75,7 +75,7 @@ is_restart_rule(::TerminationNorm, ::BoundMultiplier) = false
 is_restart_rule(::L2Norm, ::FiniteBounds) = true
 
 function initialize(
-        milp::MILP{T},
+        milp::AbstractMILP{T},
         sol::PrimalDualSolution{T, V},
         algo::Algorithm{PDLP};
         starting_time::Float64
@@ -113,7 +113,7 @@ end
 
 function solve!(
         state::PDLPState,
-        milp::MILP,
+        milp::AbstractMILP,
         algo::Algorithm{PDLP}
     )
     prog = init_progress("PDLP iterations:", algo.generic.show_progress)
@@ -130,7 +130,7 @@ function solve!(
         next_progress!(prog, state)
         must_terminate = termination_check!(state, milp, algo)
         @trace if !must_terminate & restart_check!(state, milp, algo)
-            restart!(state, algo)
+            restart!(state, milp, algo)
         end
     end
     export_certificate!(state.stats, state.infeas, milp)
@@ -150,7 +150,7 @@ ray_candidates(state::PDLPState) = ((state.sol, state.sol_last), (state.sol, sta
 
 function step!(
         state::PDLPState{T, V},
-        milp::MILP{T},
+        milp::AbstractMILP{T},
     ) where {T, V}
     (; sol, step_sizes, scratch) = state
     pdhg_update!(sol, scratch, step_sizes, milp, active_mask(state.stats))
@@ -198,7 +198,7 @@ is guarded by.
 """
 function restart_check!(
         state::PDLPState,
-        milp::MILP,
+        milp::AbstractMILP,
         algo::Algorithm{PDLP}
     )
     (;
@@ -238,7 +238,7 @@ Return `abs_err` together with both absolute errors, which live in the scratch s
 function best_error!!(
         abs_err::BatchedNumber, err1::KKTErrors, err2::KKTErrors,
         scratch::Scratch, sol1::PrimalDualSolution, sol2::PrimalDualSolution,
-        milp::MILP, ω::BatchedNumber,
+        milp::AbstractMILP, ω::BatchedNumber,
     )
     # `kkt_errors!` writes into `scratch.e1` and `e2`, so both errors come first
     kkt_errors!(err1, scratch, sol1, milp, L2Norm(), FiniteBounds())
@@ -249,11 +249,11 @@ function best_error!!(
 end
 
 """
-    restart!(state, algo)
+    restart!(state, milp, algo)
 
 Restart the PDLP iterations from the candidate selected by [`restart_check!`](@ref).
 """
-function restart!(state::PDLPState{T}, algo::Algorithm{PDLP}) where {T}
+function restart!(state::PDLPState{T}, milp::AbstractMILP, algo::Algorithm{PDLP}) where {T}
     (;
         sol, sol_avg, sol_restart,
         step_sizes, iteration, scratch, restart_stats,
@@ -269,7 +269,7 @@ function restart!(state::PDLPState{T}, algo::Algorithm{PDLP}) where {T}
     # update step sizes (must be done before losing previous restart)
     reset_stepsize!(step_sizes)
     step_sizes.ω = primal_weight_update!!(
-        scratch, step_sizes, sol, sol_restart, algo.step_size
+        scratch, step_sizes, sol, sol_restart, milp, algo.step_size
     )
     # update solutions
     zero!(sol_avg)

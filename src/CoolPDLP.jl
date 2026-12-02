@@ -35,6 +35,7 @@ include("public.jl")
     include("utils/test.jl")
     include("utils/batching.jl")
 
+    include("problems/abstract.jl")
     include("problems/milp.jl")
     include("problems/solution.jl")
     include("problems/modify.jl")
@@ -64,8 +65,15 @@ include("MOI_wrapper.jl")
 
 export GPUSparseMatrixCOO, GPUSparseMatrixCSR, GPUSparseMatrixELL
 
-export MILP, nbvar, nbvar_int, nbvar_cont, nbcons, nbcons_eq, nbcons_ineq
+export AbstractMILP, MILP, nbvar, nbvar_int, nbvar_cont, nbcons, nbcons_eq, nbcons_ineq
 export instance, nbinstances, isbatched
+@public objective_vector, objective_constant, variable_lower, variable_upper
+@public constraint_lower, constraint_upper
+@public row_scaling, column_scaling, bound_scaling, objective_scaling
+@public mul_A!, mul_At!
+@public pdhg_update!, primal_update!, dual_update!, kkt_errors!
+@public operator_norm, primal_weight_init, primal_step_norm!!, dual_step_norm!!
+@public original_solution, perform_conversion
 export PrimalDualSolution
 
 export preprocess, initialize, solve, solve!

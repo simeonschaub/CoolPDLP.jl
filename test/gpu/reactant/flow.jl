@@ -1,14 +1,12 @@
-# A min-cost-flow LP solved by a Reactant-compiled `solve!` whose constraint operands store
-# no matrix: the products with the node × arc incidence matrix are a scatter and a gather
-# over the arcs. The reference is the plain Julia solve with a `SparseMatrixCSC`.
+# A min-cost-flow LP as a problem type that stores no matrix, solved by a Reactant-compiled
+# `solve!`: the products with the node × arc incidence matrix are a scatter and a gather over
+# the arcs. The reference is the plain Julia solve of the `MILP` with a `SparseMatrixCSC`.
 #
 # This approach follows NetPDHG, as proposed by Gualandi in
 # https://coral.ise.lehigh.edu/flow-challenge-2-0/files/2026/11/abs-gual.pdf
 
 using CoolPDLP
 using CoolPDLP: termination_status
-using KernelAbstractions: KernelAbstractions, get_backend
-using LinearAlgebra
 import MathOptInterface as MOI
 using NNlib: NNlib
 using Reactant
@@ -51,68 +49,74 @@ const FLOW_SUPPLY = [
 const FLOW_OPTIMUM = 2503
 
 """
-    Incidence(tail, head, scale)
+    FlowLP(tail, head, cost, capacity, supply, row_scale)
 
-Matrix-free `Diagonal(scale) * A`, where `A` is the node × arc incidence matrix of the arcs
-`tail[a] → head[a]`: `+1` at the tail and `-1` at the head of every arc.
+The min-cost-flow problem `min costᵀx  s.t.  A x = supply, 0 ≤ x ≤ capacity` in the scaled
+variables of the preconditioner of `PDLP()`, where `A` is the node × arc incidence matrix of the
+arcs `tail[a] → head[a]`: `+1` at the tail and `-1` at the head of every arc.
 
-A product with it is an `NNlib.scatter` over the arcs and a product with its
-[`IncidenceTranspose`](@ref) an indexing by `tail` and `head`, which Reactant compiles to
-`stablehlo.scatter` and `stablehlo.gather`.
+For an incidence matrix without self loops, that preconditioner is known in closed form: the
+column scaling `1 / √2` and the row scaling `row_scale = 1 ./ sqrt.(degree)`. `cost`,
+`capacity` and `supply` are the data of the scaled problem. `cost` is a vector, or a matrix
+with one column per instance of a batch.
+
+A product by `A` is an `NNlib.scatter` over the arcs and a product by `Aᵀ` an indexing by
+`tail` and `head`, which Reactant compiles to `stablehlo.scatter` and `stablehlo.gather`.
 """
-struct Incidence{Vi, V}
+struct FlowLP{T, Vi, Vc <: AbstractVecOrMat{T}, V <: AbstractVector{T}} <: AbstractMILP{T}
     # TODO: `Reactant.Ops.scatter` takes an update function with `Int64` indices only; with
     # https://github.com/EnzymeAD/Reactant.jl/pull/3923, these could be `Int32`
     tail::Vi
     head::Vi
+    cost::Vc
+    capacity::V
+    supply::V
     # TODO: one entry per node, read by both products. A problem type that supplies its own
     # update steps could fold this scaling into the dual step size.
-    scale::V
+    row_scale::V
 end
 
-"""
-    IncidenceTranspose(A)
+CoolPDLP.nbvar(p::FlowLP) = length(p.tail)
+CoolPDLP.nbcons(p::FlowLP) = length(p.supply)
+CoolPDLP.objective_vector(p::FlowLP) = p.cost
+# TODO: every row is an equality and every lower bound is zero, but the solver's
+# projections and KKT errors handle them as general two-sided bounds
+CoolPDLP.variable_lower(::FlowLP{T}) where {T} = zero(T)
+CoolPDLP.variable_upper(p::FlowLP) = p.capacity
+CoolPDLP.constraint_lower(p::FlowLP) = p.supply
+CoolPDLP.constraint_upper(p::FlowLP) = p.supply
+CoolPDLP.row_scaling(p::FlowLP) = p.row_scale
+CoolPDLP.column_scaling(::FlowLP{T}) where {T} = inv(sqrt(T(2)))
 
-Transpose of the [`Incidence`](@ref) `A`.
-
-`LinearAlgebra.Transpose` cannot play this role: `Reactant.to_rarray` only traces a
-`Transpose` whose parent is an array.
-"""
-struct IncidenceTranspose{I <: Incidence}
-    parent::I
+# the lower bound of the flows is a number, so the zero iterates are allocated like the costs
+function CoolPDLP.PrimalDualSolution(p::FlowLP)
+    batch = size(p.cost)[2:end]
+    return PrimalDualSolution(zero(p.cost), fill!(similar(p.cost, nbcons(p), batch...), 0))
 end
-
-# what the `MILP` constructor and `solve!` call on their constraint operands
-Base.size(A::Incidence) = (length(A.scale), length(A.tail))
-Base.eltype(A::Incidence) = eltype(A.scale)
-Base.eltype(At::IncidenceTranspose) = eltype(At.parent)
-KernelAbstractions.get_backend(A::Incidence) = get_backend(A.scale)
-KernelAbstractions.get_backend(At::IncidenceTranspose) = get_backend(At.parent)
 
 # Both products take a vector or a batch, a matrix with one column per instance.
 # TODO: a PDHG iteration calls these two products one after the other, each with its own
 # pass over the arcs. A problem type that supplies the whole update could make one pass.
-function LinearAlgebra.mul!(c, A::Incidence, x)
+function CoolPDLP.mul_A!(out, p::FlowLP, x)
     # TODO: `NNlib.scatter` indexes the last dimension and a batch has its instances along
     # the second one, hence the permutations; an instance-first layout would need none
-    xt = permutedims(reshape(x, length(A.tail), :))
-    Axt = NNlib.scatter(+, xt, A.tail; dstsize = (size(xt, 1), length(A.scale)))
-    NNlib.scatter!(-, Axt, xt, A.head)
-    c .= A.scale .* reshape(permutedims(Axt), size(c))
-    return c
+    xt = permutedims(reshape(x, nbvar(p), :))
+    Axt = NNlib.scatter(+, xt, p.tail; dstsize = (size(xt, 1), nbcons(p)))
+    NNlib.scatter!(-, Axt, xt, p.head)
+    out .= p.row_scale .* reshape(permutedims(Axt), size(out)) .* CoolPDLP.column_scaling(p)
+    return out
 end
 
-function LinearAlgebra.mul!(c, At::IncidenceTranspose, y, α::Number, β::Number)
-    (; tail, head, scale) = At.parent
-    scaled_y = reshape(scale .* y, length(scale), :)
-    Aty = scaled_y[tail, :] .- scaled_y[head, :]  # a `stablehlo.gather` under Reactant
-    c .= α .* reshape(Aty, size(c)) .+ β .* c
-    return c
+function CoolPDLP.mul_At!(out, p::FlowLP, y)
+    scaled_y = reshape(p.row_scale .* y, nbcons(p), :)
+    Aty = scaled_y[p.tail, :] .- scaled_y[p.head, :]  # a `stablehlo.gather` under Reactant
+    out .= reshape(Aty, size(out)) .* CoolPDLP.column_scaling(p)
+    return out
 end
 
 # The batch solves the instance with its costs and with the costs in reverse order. The last
 # case has `Float32` iterates and `Float64` KKT errors.
-@testset "Min-cost flow with gather/scatter operands, $name" for (name, costs, reltol) in (
+@testset "Min-cost flow with gather/scatter products, $name" for (name, costs, reltol) in (
         ("single", Float64.(FLOW_COST), 1.0e-8),
         ("batched", Float64.(hcat(FLOW_COST, reverse(FLOW_COST))), 1.0e-8),
         ("mixed precision", Float32.(FLOW_COST), 1.0e-4),
@@ -120,50 +124,43 @@ end
     T = eltype(costs)
     nv, ne = length(FLOW_SUPPLY), length(FLOW_TAIL)
     batch = size(costs)[2:end]
+    # every variable has two finite bounds, so the dual residual of `kkt_errors!` is zero
+    # whatever the dual iterate: only a tight tolerance brings the objective to the optimum
+    # `FlowLP` holds the preconditioned problem without the rescaling of bounds and objective
+    algo = PDLP(
+        T, Int, SparseMatrixCSC;
+        backend = nothing, kkt_type = Float64, termination_reltol = reltol,
+        record_error_history = false, bound_objective_rescaling = CoolPDLP.NoRescaling(),
+    )
+
+    # the reference: the `MILP` with the sparse matrix, preconditioned and solved in plain Julia
     A = sparse(
         vcat(FLOW_TAIL, FLOW_HEAD), vcat(1:ne, 1:ne), vcat(ones(T, ne), -ones(T, ne)), nv, ne
     )
-    # TODO: every row is an equality and every lower bound is zero, but the solver's
-    # projections and KKT errors handle them as general two-sided bounds
     milp_init = MILP(;
         c = costs, lv = zeros(T, ne), uv = T.(FLOW_CAPACITY),
         A, lc = T.(FLOW_SUPPLY), uc = T.(FLOW_SUPPLY),
     )
-    # every variable has two finite bounds, so the dual residual of `kkt_errors!` is zero
-    # whatever the dual iterate: only a tight tolerance brings the objective to the optimum
-    algo = PDLP(
-        T, Int, SparseMatrixCSC;
-        backend = nothing, kkt_type = Float64, termination_reltol = reltol,
-        record_error_history = false,
-    )
-    # TODO: preprocessing and initialization need the sparse matrix on the host, for the
-    # scalings and for the operator norm behind the step size, although both are known in
-    # closed form or computable from products for an incidence matrix
     milp, sol = preprocess(milp_init, PrimalDualSolution(milp_init), algo)
     state = initialize(milp, sol, algo; starting_time = time())
-    state_r = to_rarray(state; track_numbers = true)
+    solve!(state, milp, algo)
 
-    # the preconditioner scales all columns of an incidence matrix without self loops alike,
-    # so the column scaling goes into the row scaling and no array has one entry per arc
-    (; c, c0, lv, uv, lc, uc, D1, D2, bound_scale, obj_scale, int_var) = milp
-    @test allequal(D2.diag)
-    op = Incidence(FLOW_TAIL, FLOW_HEAD, first(D2.diag) .* D1.diag)
-    opt = IncidenceTranspose(op)
+    degree = [count(==(v), FLOW_TAIL) + count(==(v), FLOW_HEAD) for v in 1:nv]
+    d1, d2 = inv.(sqrt.(T.(degree))), inv(sqrt(T(2)))
+    p = FlowLP(
+        FLOW_TAIL, FLOW_HEAD, d2 .* costs, T.(FLOW_CAPACITY) ./ d2, d1 .* T.(FLOW_SUPPLY), d1,
+    )
     rng = StableRNG(0)
     x, y = randn(rng, T, ne, batch...), randn(rng, T, nv, batch...)
-    @test mul!(zeros(T, nv, batch...), op, x) ≈ milp.A * x
-    @test mul!(zeros(T, ne, batch...), opt, y) ≈ milp.At * y
-    # TODO: `MILP` only receives products through its fields `A` and `At`, and preprocessing
-    # needs matrices there, hence this replacement after the fact
-    milp_op = MILP(;
-        c, c0, lv, uv, A = op, At = opt, lc, uc, D1, D2, bound_scale, obj_scale, int_var,
-    )
+    @test CoolPDLP.mul_A!(zeros(T, nv, batch...), p, x) ≈ milp.A * x
+    @test CoolPDLP.mul_At!(zeros(T, ne, batch...), p, y) ≈ milp.At * y
 
-    solve!(state, milp, algo)
-    milp_r = to_rarray(milp_op; track_numbers = true)
+    state_p = initialize(p, PrimalDualSolution(p), algo; starting_time = time())
+    state_r = to_rarray(state_p; track_numbers = true)
+    p_r = to_rarray(p)
     algo_r = to_rarray(algo; track_numbers = true)
-    compiled_solve! = @compile solve!(state_r, milp_r, algo_r)
-    compiled_solve!(state_r, milp_r, algo_r)
+    compiled_solve! = @compile solve!(state_r, p_r, algo_r)
+    compiled_solve!(state_r, p_r, algo_r)
 
     # the status covers all instances of a batch
     @test termination_status(state_r.stats) == MOI.OPTIMAL
@@ -174,6 +171,6 @@ end
     @test unwrap(state_r.sol.x) ≈ state.sol.x rtol = sqrt(eps(T))
     @test unwrap(state_r.sol.y) ≈ state.sol.y rtol = sqrt(eps(T))
     # the first instance of the batch has the costs of the optimal value
-    flow = D2.diag .* unwrap(state_r.sol.x) ./ transpose(bound_scale)
+    flow = d2 .* unwrap(state_r.sol.x)
     @test first(objective_value(flow, milp_init)) ≈ FLOW_OPTIMUM rtol = 100 * reltol
 end

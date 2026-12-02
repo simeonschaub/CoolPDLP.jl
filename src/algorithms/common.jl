@@ -289,8 +289,20 @@ end
 
 Apply preconditioning, type conversion and device transfer to `milp_init` and `sol_init` for the algorithm defined by `algo`.
 
-Return a tuple `(milp, sol)`.
+Return a tuple `(milp, sol)`, where `milp` is the problem that [`initialize`](@ref) and
+[`solve!`](@ref) work on and `sol` the starting point in its variables.
+
+A subtype of [`AbstractMILP`](@ref) other than [`MILP`](@ref) must define its own method: the
+preconditioning stages of `algo.preconditioning` read the entries of a stored matrix. The
+method chooses the scaling of the problem, reports it through [`row_scaling`](@ref),
+[`column_scaling`](@ref), [`bound_scaling`](@ref) and [`objective_scaling`](@ref) when the
+iterations run in scaled variables, and can move the problem and the starting point to the
+device with [`perform_conversion`](@ref).
 """
+function preprocess(milp::AbstractMILP, ::PrimalDualSolution, ::Algorithm)
+    return missing_hook(preprocess, milp)
+end
+
 function preprocess(
         milp_init_cpu::MILP,
         sol_init_cpu::PrimalDualSolution,
@@ -327,7 +339,7 @@ Solve the continuous relaxation of `milp` starting from solution `sol` using the
 Return a couple `(sol, stats)` where `sol` is the last solution and `stats` contains convergence information.
 """
 function solve(
-        milp_init_cpu::MILP,
+        milp_init_cpu::AbstractMILP,
         sol_init_cpu::PrimalDualSolution,
         algo::Algorithm
     )
@@ -352,8 +364,8 @@ Convert an optional tolerance to `T`, keeping `nothing` as is.
 convert_tol(::Type{T}, tol::Number) where {T} = convert(T, tol)
 convert_tol(::Type, ::Nothing) = nothing
 
-function try_solve_noconstraints!(state::AbstractState, milp::MILP, algo::Algorithm)
-    (; c, lv, uv) = milp
+function try_solve_noconstraints!(state::AbstractState, milp::AbstractMILP, algo::Algorithm)
+    c, lv, uv = objective_vector(milp), variable_lower(milp), variable_upper(milp)
     (; sol) = state
     # with no constraint rows, the box-constrained optimum can be read off `c` and the
     # bounds directly, as long as the box is feasible and bounded in the direction `c`
@@ -388,8 +400,9 @@ Such an instance is trivially infeasible, but its ray certificate would need sep
 multipliers for the lower and upper bounds, which [`infeasibility_check!`](@ref) does not have,
 so it is reported without a certificate.
 """
-function try_solve_crossed_bounds!(state::AbstractState, milp::MILP)
-    (; lv, uv, lc, uc) = milp
+function try_solve_crossed_bounds!(state::AbstractState, milp::AbstractMILP)
+    lv, uv = variable_lower(milp), variable_upper(milp)
+    lc, uc = constraint_lower(milp), constraint_upper(milp)
     (; stats) = state
     crossed = batched_any(lv .> uv) .| batched_any(lc .> uc)
     infeasible = status_code(MOI.INFEASIBLE)
@@ -405,7 +418,7 @@ function try_solve_crossed_bounds!(state::AbstractState, milp::MILP)
 end
 
 function solve(
-        milp_init_cpu::MILP,
+        milp_init_cpu::AbstractMILP,
         algo::Algorithm
     )
     sol_init_cpu = PrimalDualSolution(milp_init_cpu)
@@ -429,7 +442,7 @@ termination_rule(algo::Algorithm) = (algo.generic.termination_norm, algo.generic
 
 function termination_check!(
         state::AbstractState,
-        milp::MILP,
+        milp::AbstractMILP,
         algo::Algorithm
     )
     (; sol, scratch, stats) = state
@@ -498,8 +511,27 @@ Close the progress bar built by [`init_progress`](@ref), unless it was skipped.
 finish_progress!(prog) = finish!(prog)
 finish_progress!(::NoProgress) = nothing
 
-function get_solution(state::AbstractState, milp::MILP, algo::Algorithm)
-    rescaling = algo.preconditioning.bound_objective_rescaling
-    sol = unrescale_bounds_objective(state.sol, milp, rescaling)
+function get_solution(state::AbstractState, milp::AbstractMILP, ::Algorithm)
+    return original_solution(state.sol, milp)
+end
+
+"""
+    original_solution(sol, milp)
+
+Return the solution of the original problem that the iterate `sol` of `milp` stands for, as a
+new [`PrimalDualSolution`](@ref): `x` is multiplied by [`column_scaling`](@ref) and divided by
+[`bound_scaling`](@ref), `y` is multiplied by [`row_scaling`](@ref) and divided by
+[`objective_scaling`](@ref).
+"""
+function original_solution(sol::PrimalDualSolution, milp::AbstractMILP)
+    d1, d2 = row_scaling(milp), column_scaling(milp)
+    βr, γr = transpose(bound_scaling(milp)), transpose(objective_scaling(milp))
+    x = @. d2 * (sol.x / βr)
+    y = @. d1 * (sol.y / γr)
+    return PrimalDualSolution(x, y)
+end
+
+function original_solution(sol::PrimalDualSolution, milp::MILP)
+    sol = unrescale_bounds_objective(sol, milp, BoundObjectiveRescaling())
     return unprecondition(sol, Preconditioner(milp))
 end

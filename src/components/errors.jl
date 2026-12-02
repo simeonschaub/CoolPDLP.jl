@@ -142,46 +142,60 @@ Fill `err` with the KKT errors of `sol`, one value per column of the batch.
 The [`BoundMultiplier`](@ref) `rule` splits the reduced cost into the multiplier of the variable bounds and the dual residual.
 
 The errors are those of the original problem, before preconditioning and bound and objective
-rescaling.
+rescaling: the method for any [`AbstractMILP`](@ref) undoes the scalings reported by
+[`row_scaling`](@ref), [`column_scaling`](@ref), [`bound_scaling`](@ref) and
+[`objective_scaling`](@ref). It calls [`mul_A!`](@ref) and [`mul_At!`](@ref) once each, and
+otherwise only uses the data of `milp` in broadcasts, so that accessors returning numbers are
+supported.
 
 The residuals and the norms of the bounds and the objective are measured in the [`TerminationNorm`](@ref) `norm`.
 
 The float type of `err` must be that of `scratch.e1` and may be wider than that of `sol` and
 `milp`: the entries of the residuals and the terms of the objectives are computed in the type of
 `sol`, their norms and sums and everything derived from them in the type of `err`.
+
+A method for a problem type must fill every field of `err` (the scales are one plus the norm of
+the combined constraint bounds, one plus the norm of the objective, and one plus the absolute
+values of both objectives) with values of the type `K` of `err`: [`colnorm!!`](@ref) and
+[`colsum!!`](@ref) reduce entries of type `T` into a destination of type `K`, such as a field of
+`err`, `scratch.e1` or `scratch.e2`. It may overwrite every field of `scratch`, and must honor
+`norm` and `rule`: the restart criterion of [`PDLP`](@ref) calls it with [`L2Norm`](@ref) and
+[`FiniteBounds`](@ref), the termination check with [`termination_rule`](@ref).
 """
 function kkt_errors!(
         err::KKTErrors,
         scratch::Scratch,
         sol::PrimalDualSolution,
-        milp::MILP{T},
+        milp::AbstractMILP{T},
         norm::TerminationNorm,
         rule::BoundMultiplier = FiniteBounds(),
     ) where {T}
     (; x, y) = sol
-    (; c, c0, lv, uv, A, At, lc, uc, D1, D2) = milp
+    c, c0 = objective_vector(milp), objective_constant(milp)
+    lv, uv = variable_lower(milp), variable_upper(milp)
+    lc, uc = constraint_lower(milp), constraint_upper(milp)
+    d1, d2 = row_scaling(milp), column_scaling(milp)
     # the rescaled problem has bounds `β b`, objective `γ c` and solution `(β x, γ y)`
-    β, γ = milp.bound_scale, milp.obj_scale
+    β, γ = bound_scaling(milp), objective_scaling(milp)
     βr, γr = transpose(β), transpose(γ)
 
-    A_x = mul!(scratch.y, A, x)
-    # literals rather than `-one(T)` and `zero(T)`, which are traced under Reactant
-    c_At_y = mul!(scratch.x, At, y, -1, false)
-    c_At_y .+= c
+    A_x = mul_A!(scratch.y, milp, x)
+    At_y = mul_At!(scratch.x, milp, y)
+    c_At_y = @. scratch.x = c - At_y
     multiplier = reduced_cost_rule(rule)
     z = @. scratch.z = multiplier(c_At_y, x, lv, uv)
 
-    primal_diff = @. scratch.y = inv(D1.diag) * (A_x - clamp(A_x, lc, uc)) / βr
+    primal_diff = @. scratch.y = inv(d1) * (A_x - clamp(A_x, lc, uc)) / βr
     err.primal = colnorm!!(err.primal, primal_diff, norm)
 
-    rescaled_combined_bounds = @. scratch.y = inv(D1.diag) * combine(lc, uc) / βr
+    rescaled_combined_bounds = @. scratch.y = inv(d1) * combine(lc, uc) / βr
     err.primal_scale = colnorm!!(err.primal_scale, rescaled_combined_bounds, norm)
     err.primal_scale = broadcast!!(+, err.primal_scale, one(T), err.primal_scale)
 
-    dual_diff = @. scratch.x = inv(D2.diag) * (c_At_y - z) / γr
+    dual_diff = @. scratch.x = inv(d2) * (c_At_y - z) / γr
     err.dual = colnorm!!(err.dual, dual_diff, norm)
 
-    rescaled_obj = @. scratch.x = inv(D2.diag) * c / γr
+    rescaled_obj = @. scratch.x = inv(d2) * c / γr
     err.dual_scale = colnorm!!(err.dual_scale, rescaled_obj, norm)
     err.dual_scale = broadcast!!(+, err.dual_scale, one(T), err.dual_scale)
 

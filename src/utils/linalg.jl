@@ -308,12 +308,22 @@ function spectral_norm(
         maxiter::Integer,
     )
     x0 = allocate(get_backend(K), eltype(K), size(K, 2))
+    return power_method_norm!(x0, Symmetrized(K, Kᵀ); tol, maxiter)
+end
+
+"""
+    power_method_norm!(x0, KᵀK; tol, maxiter)
+
+Return the square root of the largest eigenvalue of the symmetric positive semidefinite
+operator `KᵀK`, computed by the power method as in [`spectral_norm`](@ref). `x0` is a work
+vector of the size of the operator, which is overwritten.
+"""
+function power_method_norm!(x0::AbstractVector, KᵀK; tol::Number, maxiter::Integer)
     x0_cpu = adapt(CPU(), x0)  # StableRNGs doesn't work on GPU
     randn!(StableRNG(0), x0_cpu)
     copyto!(x0, x0_cpu)
     # normalize initial guess following the docstring of `powm!`
     x0 ./= norm(x0)
-    KᵀK = Symmetrized(K, Kᵀ)
     λ, _, powm_history = powm!(KᵀK, x0; tol, maxiter, log = true)
     # `λ` is a Rayleigh quotient of the PSD matrix `KᵀK`, so it is mathematically
     # nonnegative; `>= zero(λ)` (not `>`) so a legitimately zero spectral norm (no

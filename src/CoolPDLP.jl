@@ -60,6 +60,8 @@ include("public.jl")
 end
 
 include("MOI_wrapper.jl")
+# returns a report built from whatever the methods of a problem type return
+include("problems/check.jl")
 
 @public sametype_transpose
 
@@ -81,6 +83,7 @@ export instance, nbinstances, isbatched
 @public colnorm!!, colsum!!, masked_broadcast!, masked_copyto!, power_method_norm!
 @public operator_norm, primal_weight_init, primal_step_norm!!, dual_step_norm!!
 @public original_solution, perform_conversion, require_default_preprocessing
+@public check_problem_interface, InterfaceReport, InterfaceCheck, passed
 export PrimalDualSolution
 
 export preprocess, initialize, solve, solve!

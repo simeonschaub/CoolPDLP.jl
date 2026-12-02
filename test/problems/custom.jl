@@ -51,7 +51,7 @@ struct ResidualLP{T, P <: EqualityLP{T}} <: AbstractMILP{T}
 end
 for f in (
         :nbvar, :nbcons, :objective_vector, :variable_lower, :variable_upper,
-        :constraint_lower, :constraint_upper,
+        :constraint_lower, :constraint_upper, :PrimalDualSolution,
     )
     @eval CoolPDLP.$f(p::ResidualLP) = CoolPDLP.$f(p.lp)
 end
@@ -426,4 +426,116 @@ end
     )
     sol, stats = solve(CountingLP(crossed), PDLP())
     @test termination_status(stats) == MOI.INFEASIBLE
+end
+
+"`EqualityLP` with one method that breaks the property named by `S`."
+struct BrokenLP{S, T, P <: EqualityLP{T}} <: AbstractMILP{T}
+    lp::P
+end
+BrokenLP{S}(lp::EqualityLP{T}) where {S, T} = BrokenLP{S, T, typeof(lp)}(lp)
+for f in (
+        :nbvar, :nbcons, :objective_vector, :variable_lower, :variable_upper,
+        :constraint_lower, :constraint_upper, :PrimalDualSolution,
+    )
+    @eval CoolPDLP.$f(p::BrokenLP) = CoolPDLP.$f(p.lp)
+end
+CoolPDLP.mul_A!(out, p::BrokenLP, x) = mul_A!(out, p.lp, x)
+CoolPDLP.mul_At!(out, p::BrokenLP, y) = mul_At!(out, p.lp, y)
+CoolPDLP.mul_At!(out, p::BrokenLP{:adjoint}, y) = 2 .* mul_At!(out, p.lp, y)
+function CoolPDLP.operator_norm(p::BrokenLP{:norm}, params::CoolPDLP.StepSizeParameters)
+    return operator_norm(p.lp, params) / 2
+end
+function CoolPDLP.primal_residual!(out, sol::PrimalDualSolution, p::BrokenLP{:residual})
+    return fill!(out, 0)
+end
+function CoolPDLP.halpern_pdhg_update!(
+        z::PrimalDualSolution, sol::PrimalDualSolution, ::PrimalDualSolution, scratch::Scratch,
+        step_sizes::StepSizes, ::Number, ::Number, p::BrokenLP{:halpern}, active::Bool,
+    )
+    copy!(sol, z)
+    pdhg_update!(sol, scratch, step_sizes, p, active)
+    return copy!(z, sol)
+end
+
+"A batch seen through the accessors of its `MILP`, whose dual update ignores the mask."
+struct UnmaskedLP{T, P <: MILP{T}} <: AbstractMILP{T}
+    milp::P
+end
+for f in (
+        :nbvar, :nbcons, :objective_vector, :objective_constant, :variable_lower,
+        :variable_upper, :constraint_lower, :constraint_upper, :PrimalDualSolution,
+    )
+    @eval CoolPDLP.$f(p::UnmaskedLP) = CoolPDLP.$f(p.milp)
+end
+CoolPDLP.mul_A!(out, p::UnmaskedLP, x) = mul_A!(out, p.milp, x)
+CoolPDLP.mul_At!(out, p::UnmaskedLP, y) = mul_At!(out, p.milp, y)
+function CoolPDLP.dual_update!(y, A_xdiff, σ, p::UnmaskedLP, _)
+    return dual_update!(y, A_xdiff, σ, p.milp, true)
+end
+
+@testset "Interface check" begin
+    failed(report) = [check.name for check in report.checks if !check.passed]
+    lp = random_equality_lp(StableRNG(0), 8, 15)
+    milps, milp_batch = random_milp_batch(StableRNG(1), 20, 30, 0.4, 3)
+
+    @testset "$(nameof(typeof(p)))" for p in (
+            milps[1], milp_batch, CountingLP(milps[1]), CountingLP(milp_batch), lp,
+            ResidualLP(lp), FusedStepLP(lp),
+        )
+        report = CoolPDLP.check_problem_interface(p; rng = StableRNG(2))
+        @test CoolPDLP.passed(report)
+        @test isempty(failed(report))
+        @test length(report.checks) >= 11
+    end
+
+    @testset "Reference" begin
+        unscaled = MILP(;
+            c = lp.c, lv = zero(lp.c), uv = fill(Inf, length(lp.c)), A = sparse(lp.A),
+            lc = lp.b, uc = lp.b,
+        )
+        report = CoolPDLP.check_problem_interface(lp; rng = StableRNG(2), reference = unscaled)
+        @test CoolPDLP.passed(report)
+        @test any(check -> occursin("reference", check.name), report.checks)
+        report = CoolPDLP.check_problem_interface(
+            lp; rng = StableRNG(2), reference = unscaled, same_steps = true,
+        )
+        @test failed(report) == ["pdhg_update! equals that of the reference"]
+        report = CoolPDLP.check_problem_interface(
+            CountingLP(milps[1]); rng = StableRNG(2), reference = milps[1], same_steps = true,
+        )
+        @test CoolPDLP.passed(report)
+    end
+
+    @testset "Device arrays" begin
+        params = ConversionParameters(Float64, Int, CoolPDLP.GPUSparseMatrixCSR; backend = JLBackend())
+        milp_jl = perform_conversion(milps[1], params)
+        @test milp_jl.c isa JLArray
+        @test CoolPDLP.passed(CoolPDLP.check_problem_interface(milp_jl; rng = StableRNG(2)))
+    end
+
+    @testset "Float64 KKT errors of Float32 iterates" begin
+        lp32 = EqualityLP(map(a -> Float32.(a), (lp.c, lp.A, lp.b, lp.t, lp.s))...)
+        report = CoolPDLP.check_problem_interface(
+            ResidualLP(lp32); rng = StableRNG(2), kkt_type = Float64,
+        )
+        @test CoolPDLP.passed(report)
+    end
+
+    @testset "Violations are reported" begin
+        check(p) = CoolPDLP.check_problem_interface(p; rng = StableRNG(2))
+        @test "mul_A! and mul_At! are adjoint" in failed(check(BrokenLP{:adjoint}(lp)))
+        @test failed(check(BrokenLP{:norm}(lp))) ==
+            ["operator_norm bounds the norm of the scaled operator"]
+        @test all(startswith("kkt_errors! equals the generic evaluation"), failed(check(BrokenLP{:residual}(lp))))
+        @test length(failed(check(BrokenLP{:residual}(lp)))) == 4
+        @test failed(check(BrokenLP{:halpern}(lp))) ==
+            ["halpern_pdhg_update! equals pdhg_update! then the combination"]
+        @test failed(check(UnmaskedLP(milp_batch))) ==
+            ["the updates leave inactive instances unchanged"]
+        report = check(EmptyLP())
+        @test !CoolPDLP.passed(report)
+        @test occursin("FAIL", sprint(show, report))
+        @test occursin("is not implemented for `EmptyLP`", sprint(show, report))
+        @test occursin("11 of 11 checks passed", sprint(show, check(lp)))
+    end
 end

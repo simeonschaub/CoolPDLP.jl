@@ -159,7 +159,6 @@ end
     )
     T = eltype(costs)
     nv, ne = length(FLOW_SUPPLY), length(FLOW_TAIL)
-    batch = size(costs)[2:end]
     # every variable has two finite bounds, so the dual residual of `kkt_errors!` with
     # `FiniteBounds`, the default of `PDLP`, is zero whatever the dual iterate: only a tight
     # tolerance brings the objective to the optimum
@@ -179,10 +178,9 @@ end
     )
     degree = [count(==(v), FLOW_TAIL) + count(==(v), FLOW_HEAD) for v in 1:nv]
     p = FlowLP(FLOW_TAIL, FLOW_HEAD, costs, T.(FLOW_CAPACITY), T.(FLOW_SUPPLY), T.(degree))
-    rng = StableRNG(0)
-    x, y = randn(rng, T, ne, batch...), randn(rng, T, nv, batch...)
-    @test CoolPDLP.mul_A!(zeros(T, nv, batch...), p, x) ≈ A * x
-    @test CoolPDLP.mul_At!(zeros(T, ne, batch...), p, y) ≈ transpose(A) * y
+    # the products, the update steps and the KKT errors against the accessors and the `MILP`
+    report = CoolPDLP.check_problem_interface(p; rng = StableRNG(0), reference = milp_init)
+    @test CoolPDLP.passed(report)
 
     state_p = initialize(p, PrimalDualSolution(p), algo; starting_time = time())
     state_r = to_rarray(state_p; track_numbers = true)

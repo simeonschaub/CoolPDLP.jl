@@ -114,20 +114,22 @@ function CoolPDLP.mul_At!(out, p::FlowLP, y)
     return out
 end
 
-# The batch solves the instance with its costs and with the costs in reverse order. The last
-# case has `Float32` iterates and `Float64` KKT errors.
-@testset "Min-cost flow with gather/scatter products, $name" for (name, costs, reltol) in (
-        ("single", Float64.(FLOW_COST), 1.0e-8),
-        ("batched", Float64.(hcat(FLOW_COST, reverse(FLOW_COST))), 1.0e-8),
-        ("mixed precision", Float32.(FLOW_COST), 1.0e-4),
+# The batch solves the instance with its costs and with the costs in reverse order. The
+# mixed-precision case has `Float32` iterates and `Float64` KKT errors.
+@testset "Min-cost flow with gather/scatter products, $name" for (name, alg, costs, reltol) in (
+        ("single", PDLP, Float64.(FLOW_COST), 1.0e-8),
+        ("batched", PDLP, Float64.(hcat(FLOW_COST, reverse(FLOW_COST))), 1.0e-8),
+        ("mixed precision", PDLP, Float32.(FLOW_COST), 1.0e-4),
+        ("HPDLP", HPDLP, Float64.(FLOW_COST), 1.0e-8),
     )
     T = eltype(costs)
     nv, ne = length(FLOW_SUPPLY), length(FLOW_TAIL)
     batch = size(costs)[2:end]
-    # every variable has two finite bounds, so the dual residual of `kkt_errors!` is zero
-    # whatever the dual iterate: only a tight tolerance brings the objective to the optimum
+    # every variable has two finite bounds, so the dual residual of `kkt_errors!` with
+    # `FiniteBounds`, the default of `PDLP`, is zero whatever the dual iterate: only a tight
+    # tolerance brings the objective to the optimum
     # `FlowLP` holds the preconditioned problem without the rescaling of bounds and objective
-    algo = PDLP(
+    algo = alg(
         T, Int, SparseMatrixCSC;
         backend = nothing, kkt_type = Float64, termination_reltol = reltol,
         record_error_history = false, bound_objective_rescaling = CoolPDLP.NoRescaling(),

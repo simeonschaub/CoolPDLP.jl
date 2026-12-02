@@ -74,6 +74,7 @@ export instance, nbinstances, isbatched
 @public pdhg_update!, primal_update!, dual_update!, kkt_errors!
 @public primal_residual!, dual_residual!, constraint_bound_norm!!, objective_norm!!
 @public primal_objective!!, dual_objective!!
+@public averaged_pdhg_update!, halpern_pdhg_update!
 @public operator_norm, primal_weight_init, primal_step_norm!!, dual_step_norm!!
 @public original_solution, perform_conversion
 export PrimalDualSolution

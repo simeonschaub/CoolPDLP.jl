@@ -152,23 +152,43 @@ function step!(
         state::PDLPState{T, V},
         milp::AbstractMILP{T},
     ) where {T, V}
-    (; sol, step_sizes, scratch) = state
-    pdhg_update!(sol, scratch, step_sizes, milp, active_mask(state.stats))
+    (; sol, sol_avg, step_sizes, scratch) = state
+    active = active_mask(state.stats)
+    averaged_pdhg_update!(sol, sol_avg, scratch, step_sizes, milp, active)
     state.stats.kkt_passes += 1
-    update_average!(state)
+    add_stepsize!(step_sizes, active)
     add_inner!(state.iteration)
     return nothing
 end
 
-function update_average!(state::PDLPState)
-    (; sol, sol_avg, step_sizes, scratch) = state
+"""
+    averaged_pdhg_update!(sol, sol_avg, scratch, step_sizes, milp, active)
+
+Apply one PDHG update to the iterates `sol` (see [`pdhg_update!`](@ref)), then move the average
+`sol_avg` of the iterates since the last restart towards the new iterate, with weights given by
+the step size `η = step_sizes.η` and the sum `η_sum = step_sizes.η_sum` of the step sizes that
+the average holds already:
+
+    sol_avg = (η * sol + η_sum * sol_avg) / (η + η_sum)
+
+both in place, for the instances flagged in `active` only. This is the whole of what a step of
+[`PDLP`](@ref) does to the iterates.
+
+The method for any [`AbstractMILP`](@ref) calls [`pdhg_update!`](@ref) and then makes one pass
+over each of `sol_avg.x` and `sol_avg.y`. A problem type can specialize it to compute the
+update and the average in the same pass. A method may overwrite every field of `scratch`, must
+leave `step_sizes` as it is, and must leave the columns of the inactive instances unchanged.
+"""
+function averaged_pdhg_update!(
+        sol::PrimalDualSolution, sol_avg::PrimalDualSolution, scratch::Scratch,
+        step_sizes::StepSizes, milp::AbstractMILP, active,
+    )
+    pdhg_update!(sol, scratch, step_sizes, milp, active)
     (; η, η_sum) = step_sizes
-    active = active_mask(state.stats)
     weight_new = broadcast!!((a, b) -> a / (a + b), scratch.b1, η, η_sum)
     weight_avg = broadcast!!((a, b) -> b / (a + b), scratch.b2, η, η_sum)
     masked_axpby!(weight_new, sol, weight_avg, sol_avg, active)
-    add_stepsize!(step_sizes, active)
-    return nothing
+    return sol
 end
 
 """

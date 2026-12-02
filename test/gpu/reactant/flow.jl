@@ -49,16 +49,17 @@ const FLOW_SUPPLY = [
 const FLOW_OPTIMUM = 2503
 
 """
-    FlowLP(tail, head, cost, capacity, supply, row_scale)
+    FlowLP(tail, head, cost, capacity, supply, degree)
 
-The min-cost-flow problem `min costᵀx  s.t.  A x = supply, 0 ≤ x ≤ capacity` in the scaled
-variables of the preconditioner of `PDLP()`, where `A` is the node × arc incidence matrix of the
-arcs `tail[a] → head[a]`: `+1` at the tail and `-1` at the head of every arc.
+The min-cost-flow problem `min costᵀx  s.t.  A x = supply, 0 ≤ x ≤ capacity`, where `A` is the
+node × arc incidence matrix of the arcs `tail[a] → head[a]`: `+1` at the tail and `-1` at the
+head of every arc. `cost` is a vector, or a matrix with one column per instance of a batch,
+and `degree` counts the arcs at each node.
 
-For an incidence matrix without self loops, that preconditioner is known in closed form: the
-column scaling `1 / √2` and the row scaling `row_scale = 1 ./ sqrt.(degree)`. `cost`,
-`capacity` and `supply` are the data of the scaled problem. `cost` is a vector, or a matrix
-with one column per instance of a batch.
+The iterates are the flows and the node potentials themselves. For an incidence matrix
+without self loops, the preconditioner of `PDLP()` is known in closed form, `D₂ = I / √2` and
+`D₁ = Diagonal(degree)^(-1/2)`: it is in the diagonal steps `τ / 2` and `σ ./ degree`, and the
+products read no scaling.
 
 A product by `A` is an `NNlib.scatter` over the arcs and a product by `Aᵀ` an indexing by
 `tail` and `head`, which Reactant compiles to `stablehlo.scatter` and `stablehlo.gather`.
@@ -71,9 +72,7 @@ struct FlowLP{T, Vi, Vc <: AbstractVecOrMat{T}, V <: AbstractVector{T}} <: Abstr
     cost::Vc
     capacity::V
     supply::V
-    # TODO: one entry per node, read by both products. A problem type that supplies its own
-    # update steps could fold this scaling into the dual step size.
-    row_scale::V
+    degree::V
 end
 
 CoolPDLP.nbvar(p::FlowLP) = length(p.tail)
@@ -83,8 +82,6 @@ CoolPDLP.variable_lower(::FlowLP{T}) where {T} = zero(T)
 CoolPDLP.variable_upper(p::FlowLP) = p.capacity
 CoolPDLP.constraint_lower(p::FlowLP) = p.supply
 CoolPDLP.constraint_upper(p::FlowLP) = p.supply
-CoolPDLP.row_scaling(p::FlowLP) = p.row_scale
-CoolPDLP.column_scaling(::FlowLP{T}) where {T} = inv(sqrt(T(2)))
 
 # the lower bound of the flows is a number, so the zero iterates are allocated like the costs
 function CoolPDLP.PrimalDualSolution(p::FlowLP)
@@ -93,29 +90,53 @@ function CoolPDLP.PrimalDualSolution(p::FlowLP)
 end
 
 # Both products take a vector or a batch, a matrix with one column per instance.
-# TODO: a PDHG iteration calls these two products one after the other, each with its own
-# pass over the arcs. A problem type that supplies the whole update could make one pass.
 function CoolPDLP.mul_A!(out, p::FlowLP, x)
     # TODO: `NNlib.scatter` indexes the last dimension and a batch has its instances along
     # the second one, hence the permutations; an instance-first layout would need none
     xt = permutedims(reshape(x, nbvar(p), :))
     Axt = NNlib.scatter(+, xt, p.tail; dstsize = (size(xt, 1), nbcons(p)))
     NNlib.scatter!(-, Axt, xt, p.head)
-    out .= p.row_scale .* reshape(permutedims(Axt), size(out)) .* CoolPDLP.column_scaling(p)
+    out .= reshape(permutedims(Axt), size(out))
     return out
 end
 
 function CoolPDLP.mul_At!(out, p::FlowLP, y)
-    scaled_y = reshape(p.row_scale .* y, nbcons(p), :)
-    Aty = scaled_y[p.tail, :] .- scaled_y[p.head, :]  # a `stablehlo.gather` under Reactant
-    out .= reshape(Aty, size(out)) .* CoolPDLP.column_scaling(p)
+    ym = reshape(y, nbcons(p), :)
+    Aty = ym[p.tail, :] .- ym[p.head, :]  # a `stablehlo.gather` under Reactant
+    out .= reshape(Aty, size(out))
     return out
+end
+
+function CoolPDLP.primal_update!(xp, x, At_y, τ, p::FlowLP)
+    @. xp = clamp(x - τ / 2 * (p.cost - At_y), 0, p.capacity)
+    return xp
+end
+
+function CoolPDLP.dual_update!(y, A_xdiff, σ, p::FlowLP, active)
+    CoolPDLP.masked_broadcast!(y, active, y, σ, p.degree, p.supply, A_xdiff) do y, σ, d, b, s
+        y + σ / d * (b - s)
+    end
+    return y
+end
+
+# what the solver measures in the scaled variables `D₂⁻¹ x` and `D₁⁻¹ y`: the bound
+# `‖D₁ A D₂‖ ≤ 1`, the norms of a step and the primal weight `‖D₂ c‖ / ‖D₁ b‖`
+CoolPDLP.operator_norm(::FlowLP{T}, ::CoolPDLP.StepSizeParameters) where {T} = one(T)
+function CoolPDLP.primal_step_norm!!(dest::CoolPDLP.BatchedNumber, Δx, ::FlowLP{T}) where {T}
+    return CoolPDLP.colnorm!!(dest, sqrt(T(2)) .* Δx)
+end
+function CoolPDLP.dual_step_norm!!(dest::CoolPDLP.BatchedNumber, Δy, p::FlowLP)
+    return CoolPDLP.colnorm!!(dest, sqrt.(p.degree) .* Δy)
+end
+function CoolPDLP.primal_weight_init(p::FlowLP{T}, ::CoolPDLP.StepSizeParameters) where {T}
+    scaled_supply = p.supply ./ sqrt.(p.degree)
+    return CoolPDLP.colnorm(p.cost) ./ (sqrt(T(2)) * CoolPDLP.colnorm(scaled_supply))
 end
 
 # every row is an equality: the primal residual needs no projection onto `[lc, uc]`
 function CoolPDLP.primal_residual!(out, sol::PrimalDualSolution, p::FlowLP)
     CoolPDLP.mul_A!(out, p, sol.x)
-    @. out = (out - p.supply) / p.row_scale
+    out .-= p.supply
     return out
 end
 
@@ -142,14 +163,13 @@ end
     # every variable has two finite bounds, so the dual residual of `kkt_errors!` with
     # `FiniteBounds`, the default of `PDLP`, is zero whatever the dual iterate: only a tight
     # tolerance brings the objective to the optimum
-    # `FlowLP` holds the preconditioned problem without the rescaling of bounds and objective
     algo = alg(
         T, Int, SparseMatrixCSC;
         backend = nothing, kkt_type = Float64, termination_reltol = reltol,
-        record_error_history = false, bound_objective_rescaling = CoolPDLP.NoRescaling(),
+        record_error_history = false,
     )
 
-    # the reference: the `MILP` with the sparse matrix, preconditioned and solved in plain Julia
+    # the reference: the `MILP` with the sparse matrix
     A = sparse(
         vcat(FLOW_TAIL, FLOW_HEAD), vcat(1:ne, 1:ne), vcat(ones(T, ne), -ones(T, ne)), nv, ne
     )
@@ -157,19 +177,12 @@ end
         c = costs, lv = zeros(T, ne), uv = T.(FLOW_CAPACITY),
         A, lc = T.(FLOW_SUPPLY), uc = T.(FLOW_SUPPLY),
     )
-    milp, sol = preprocess(milp_init, PrimalDualSolution(milp_init), algo)
-    state = initialize(milp, sol, algo; starting_time = time())
-    solve!(state, milp, algo)
-
     degree = [count(==(v), FLOW_TAIL) + count(==(v), FLOW_HEAD) for v in 1:nv]
-    d1, d2 = inv.(sqrt.(T.(degree))), inv(sqrt(T(2)))
-    p = FlowLP(
-        FLOW_TAIL, FLOW_HEAD, d2 .* costs, T.(FLOW_CAPACITY) ./ d2, d1 .* T.(FLOW_SUPPLY), d1,
-    )
+    p = FlowLP(FLOW_TAIL, FLOW_HEAD, costs, T.(FLOW_CAPACITY), T.(FLOW_SUPPLY), T.(degree))
     rng = StableRNG(0)
     x, y = randn(rng, T, ne, batch...), randn(rng, T, nv, batch...)
-    @test CoolPDLP.mul_A!(zeros(T, nv, batch...), p, x) ≈ milp.A * x
-    @test CoolPDLP.mul_At!(zeros(T, ne, batch...), p, y) ≈ milp.At * y
+    @test CoolPDLP.mul_A!(zeros(T, nv, batch...), p, x) ≈ A * x
+    @test CoolPDLP.mul_At!(zeros(T, ne, batch...), p, y) ≈ transpose(A) * y
 
     state_p = initialize(p, PrimalDualSolution(p), algo; starting_time = time())
     state_r = to_rarray(state_p; track_numbers = true)
@@ -181,12 +194,13 @@ end
     # the status covers all instances of a batch
     @test termination_status(state_r.stats) == MOI.OPTIMAL
     @test Reactant.unwrapped_eltype(state_r.stats.err.primal) == Float64
-    @test unwrap(state_r.stats.kkt_passes) == state.stats.kkt_passes
-    # a scatter adds the arcs of a node in another order than a product by rows of the
-    # sparse matrix, so the iterates agree to rounding and not bit for bit
-    @test unwrap(state_r.sol.x) ≈ state.sol.x rtol = sqrt(eps(T))
-    @test unwrap(state_r.sol.y) ≈ state.sol.y rtol = sqrt(eps(T))
+    # the KKT errors of the result, evaluated on the `MILP` with the sparse matrix
+    sol = PrimalDualSolution(unwrap(state_r.sol.x), unwrap(state_r.sol.y))
+    err = CoolPDLP.kkt_errors!(
+        CoolPDLP.KKTErrors(Float64, sol), CoolPDLP.Scratch(Float64, sol), sol, milp_init,
+        CoolPDLP.termination_rule(algo)...,
+    )
+    @test all(CoolPDLP.relative(err) .<= 1.01 * reltol)
     # the first instance of the batch has the costs of the optimal value
-    flow = d2 .* unwrap(state_r.sol.x)
-    @test first(objective_value(flow, milp_init)) ≈ FLOW_OPTIMUM rtol = 100 * reltol
+    @test first(objective_value(sol.x, milp_init)) ≈ FLOW_OPTIMUM rtol = 100 * reltol
 end

@@ -295,8 +295,10 @@ Apply one reflected Halpern step
     z ← (k+1)/(k+2) * (γ (2T(z) - z) + (1 - γ) z) + 1/(k+2) * z⁰
 
 where `T` is the PDHG operator, `k` the number of steps since the last restart and `z⁰` the
-anchor. `T(z)` is kept in `state.sol`. With `Val(true)`, the fixed-point residual
-`‖z - T(z)‖_P` is also stored in `state.halpern.fpe`.
+anchor. With `Val(true)`, `T(z)` is kept in `state.sol` and the fixed-point residual
+`‖z - T(z)‖_P` is stored in `state.halpern.fpe`: the termination check and the restart read
+both. With `Val(false)`, the step is [`halpern_pdhg_update!`](@ref), after which the active
+instances of `state.sol` hold no specified value.
 """
 function step!(
         state::HPDLPState{T},
@@ -308,19 +310,71 @@ function step!(
     γ = algo.specific.reflection_coefficient
     # a frozen instance keeps `T(z)` and `z` as they were when it terminated
     active = active_mask(state.stats)
-    masked_copy!(sol, active, z)
-    pdhg_update!(sol, scratch, step_sizes, milp, active)
     if fixed_point_error
+        masked_copy!(sol, active, z)
+        pdhg_update!(sol, scratch, step_sizes, milp, active)
         halpern.fpe = fixed_point_error!!(halpern.fpe, scratch, z, sol, milp, step_sizes)
         state.stats.extra_products += 1
+        halpern_combination!(z, sol, z_anchor, scratch, halpern.inner, γ, active)
+    else
+        halpern_pdhg_update!(
+            z, sol, z_anchor, scratch, step_sizes, halpern.inner, γ, milp, active,
+        )
     end
-    w = batched_apply!!(k -> (k + 1) / (k + 2), scratch.b1, halpern.inner)
-    halpern_combine!(z.x, w, γ, sol.x, z_anchor.x, active)
-    halpern_combine!(z.y, w, γ, sol.y, z_anchor.y, active)
     halpern.inner = masked_apply!!(k -> k + 1, halpern.inner, active, halpern.inner)
     halpern.total += 1
     state.stats.kkt_passes += 1
     return nothing
+end
+
+"""
+    halpern_pdhg_update!(z, sol, z_anchor, scratch, step_sizes, inner, γ, milp, active)
+
+Apply one reflected Halpern step to `z`, in place, for the instances flagged in `active` only:
+
+    z = w * (γ * (2T(z) - z) + (1 - γ) * z) + (1 - w) * z_anchor,   w = (inner + 1) / (inner + 2)
+
+where `T` is the PDHG update of [`pdhg_update!`](@ref) with the step sizes `step_sizes`, `inner`
+is the number of steps since the last restart (one per instance of a batch) and `γ` the
+reflection coefficient. This is the whole of what a step of [`HPDLP`](@ref) does to the iterates
+when it does not evaluate the fixed-point residual.
+
+`sol` is work space shaped like `z`: the method for any [`AbstractMILP`](@ref) copies `z` into
+it, calls [`pdhg_update!`](@ref) on it and combines the result with `z` and `z_anchor`, one
+pass over each. A problem type can specialize it to compute `T(z)` and the combination in the
+same pass, without writing `T(z)` anywhere. A method may overwrite every field of `scratch` and
+the active instances of `sol`, must leave `z_anchor` and `step_sizes` as they are, and must
+leave the columns of the inactive instances of `z` and `sol` unchanged.
+
+The steps that evaluate the fixed-point residual (two per check, see [`solve!`](@ref)) call
+[`pdhg_update!`](@ref) instead, so a specialized method must give the same `z` as the method
+for any [`AbstractMILP`](@ref) does with the `pdhg_update!` of the problem type.
+"""
+function halpern_pdhg_update!(
+        z::PrimalDualSolution, sol::PrimalDualSolution, z_anchor::PrimalDualSolution,
+        scratch::Scratch, step_sizes::StepSizes, inner::BatchedNumber, γ::Number,
+        milp::AbstractMILP, active,
+    )
+    masked_copy!(sol, active, z)
+    pdhg_update!(sol, scratch, step_sizes, milp, active)
+    return halpern_combination!(z, sol, z_anchor, scratch, inner, γ, active)
+end
+
+"""
+    halpern_combination!(z, Tz, z_anchor, scratch, inner, γ, active)
+
+Combine `z`, its PDHG image `Tz` and the anchor into the next Halpern iterate, written into `z`
+for the instances flagged in `active` (see [`halpern_pdhg_update!`](@ref) for the formula). The
+weights are formed in `scratch.b1`.
+"""
+function halpern_combination!(
+        z::PrimalDualSolution, Tz::PrimalDualSolution, z_anchor::PrimalDualSolution,
+        scratch::Scratch, inner::BatchedNumber, γ::Number, active,
+    )
+    w = batched_apply!!(k -> (k + 1) / (k + 2), scratch.b1, inner)
+    halpern_combine!(z.x, w, γ, Tz.x, z_anchor.x, active)
+    halpern_combine!(z.y, w, γ, Tz.y, z_anchor.y, active)
+    return z
 end
 
 function halpern_combine!(

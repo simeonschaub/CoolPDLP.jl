@@ -77,6 +77,66 @@ function CoolPDLP.primal_objective!!(dest, ::Scratch, sol::PrimalDualSolution, p
     return oftype(dest, dot(p.lp.c, sol.x))
 end
 
+"`EqualityLP` whose PDLP and HPDLP steps each update the iterates in one method."
+struct FusedStepLP{T, P <: EqualityLP{T}} <: AbstractMILP{T}
+    lp::P
+    calls::Base.RefValue{Int}
+end
+FusedStepLP(lp::EqualityLP) = FusedStepLP(lp, Ref(0))
+for f in (
+        :nbvar, :nbcons, :objective_vector, :variable_lower, :variable_upper,
+        :constraint_lower, :constraint_upper, :PrimalDualSolution,
+    )
+    @eval CoolPDLP.$f(p::FusedStepLP) = CoolPDLP.$f(p.lp)
+end
+for f in (:operator_norm, :primal_weight_init)
+    @eval CoolPDLP.$f(p::FusedStepLP, params::CoolPDLP.StepSizeParameters) = CoolPDLP.$f(p.lp, params)
+end
+for f in (:mul_A!, :mul_At!)
+    @eval CoolPDLP.$f(out, p::FusedStepLP, v) = CoolPDLP.$f(out, p.lp, v)
+end
+CoolPDLP.primal_step_norm!!(dest::Number, Δx, p::FusedStepLP) = CoolPDLP.primal_step_norm!!(dest, Δx, p.lp)
+CoolPDLP.dual_step_norm!!(dest::Number, Δy, p::FusedStepLP) = CoolPDLP.dual_step_norm!!(dest, Δy, p.lp)
+CoolPDLP.primal_update!(xp, x, At_y, τ, p::FusedStepLP) = primal_update!(xp, x, At_y, τ, p.lp)
+CoolPDLP.dual_update!(y, A_xdiff, σ, p::FusedStepLP, active::Bool) = dual_update!(y, A_xdiff, σ, p.lp, active)
+CoolPDLP.preprocess(p::FusedStepLP, sol::PrimalDualSolution, ::CoolPDLP.Algorithm) = (p, sol)
+
+"The PDHG image of `(x, y)` for an `EqualityLP`, as new arrays."
+function pdhg_image(lp::EqualityLP, x, y, step_sizes::StepSizes)
+    (; c, A, b, t, s) = lp
+    τ, σ = step_sizes.η / step_sizes.ω, step_sizes.η * step_sizes.ω
+    xp = max.(x .- τ .* t .* (c .- transpose(A) * y), 0)
+    yp = y .+ σ .* s .* (b .- A * (2 .* xp .- x))
+    return xp, yp
+end
+function CoolPDLP.averaged_pdhg_update!(
+        sol::PrimalDualSolution, sol_avg::PrimalDualSolution, ::Scratch, step_sizes::StepSizes,
+        p::FusedStepLP, ::Bool,
+    )
+    p.calls[] += 1
+    (; η, η_sum) = step_sizes
+    xp, yp = pdhg_image(p.lp, sol.x, sol.y, step_sizes)
+    sol.x .= xp
+    sol.y .= yp
+    @. sol_avg.x = (η * xp + η_sum * sol_avg.x) / (η + η_sum)
+    @. sol_avg.y = (η * yp + η_sum * sol_avg.y) / (η + η_sum)
+    return sol
+end
+function CoolPDLP.halpern_pdhg_update!(
+        z::PrimalDualSolution, sol::PrimalDualSolution, z_anchor::PrimalDualSolution, ::Scratch,
+        step_sizes::StepSizes, inner::Number, γ::Number, p::FusedStepLP, ::Bool,
+    )
+    p.calls[] += 1
+    Tx, Ty = pdhg_image(p.lp, z.x, z.y, step_sizes)
+    w = (inner + 1) / (inner + 2)
+    @. z.x = w * (γ * (2Tx - z.x) + (1 - γ) * z.x) + (1 - w) * z_anchor.x
+    @. z.y = w * (γ * (2Ty - z.y) + (1 - γ) * z.y) + (1 - w) * z_anchor.y
+    # the work space holds no specified value after the step
+    fill!(sol.x, NaN)
+    fill!(sol.y, NaN)
+    return z
+end
+
 same(sol1, sol2) = sol1.x == sol2.x && sol1.y == sol2.y
 
 @testset "Missing methods are reported" begin
@@ -272,6 +332,21 @@ end
         @test sol_fused.x ≈ sol.x
         @test sol_fused.y ≈ sol.y
     end
+end
+
+@testset "Whole step in one method, $name" for (name, algo) in ("PDLP" => PDLP(), "HPDLP" => HPDLP())
+    lp = random_equality_lp(StableRNG(0), 8, 15)
+    fused = FusedStepLP(lp)
+    start(q) = initialize(q, PrimalDualSolution(q), algo; starting_time = time())
+    state, state_ref = start(fused), start(lp)
+    solve!(state, fused, algo)
+    solve!(state_ref, lp, algo)
+    @test termination_status(state.stats) == MOI.OPTIMAL
+    @test fused.calls[] > 0
+    @test state.stats.kkt_passes == state_ref.stats.kkt_passes
+    @test state.sol.x ≈ state_ref.sol.x rtol = 1.0e-6
+    @test state.sol.y ≈ state_ref.sol.y rtol = 1.0e-6
+    @test state.stats.err ≈ state_ref.stats.err rtol = 1.0e-6
 end
 
 @testset "Solution of the original problem" begin

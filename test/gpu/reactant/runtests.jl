@@ -487,6 +487,10 @@ else
     end
 end
 
+@testset verbose = true "Min-cost flow" begin
+    include("flow.jl")
+end
+
 if REACTANT_BACKEND != "cpu"
     @testset verbose = true "GPU" begin
         include("gpu.jl")

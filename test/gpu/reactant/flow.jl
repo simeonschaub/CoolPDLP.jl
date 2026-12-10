@@ -110,27 +110,31 @@ function LinearAlgebra.mul!(c, At::IncidenceTranspose, y, α::Number, β::Number
     return c
 end
 
-# the batch solves the instance with its costs and with the costs in reverse order
-@testset "Min-cost flow with gather/scatter operands, $name" for (name, costs) in (
-        ("single", float(FLOW_COST)),
-        ("batched", float(hcat(FLOW_COST, reverse(FLOW_COST)))),
+# The batch solves the instance with its costs and with the costs in reverse order. The last
+# case has `Float32` iterates and `Float64` KKT errors.
+@testset "Min-cost flow with gather/scatter operands, $name" for (name, costs, reltol) in (
+        ("single", Float64.(FLOW_COST), 1.0e-8),
+        ("batched", Float64.(hcat(FLOW_COST, reverse(FLOW_COST))), 1.0e-8),
+        ("mixed precision", Float32.(FLOW_COST), 1.0e-4),
     )
+    T = eltype(costs)
     nv, ne = length(FLOW_SUPPLY), length(FLOW_TAIL)
     batch = size(costs)[2:end]
     A = sparse(
-        vcat(FLOW_TAIL, FLOW_HEAD), vcat(1:ne, 1:ne), vcat(ones(ne), -ones(ne)), nv, ne
+        vcat(FLOW_TAIL, FLOW_HEAD), vcat(1:ne, 1:ne), vcat(ones(T, ne), -ones(T, ne)), nv, ne
     )
     # TODO: every row is an equality and every lower bound is zero, but the solver's
     # projections and KKT errors handle them as general two-sided bounds
     milp_init = MILP(;
-        c = costs, lv = zeros(ne), uv = float(FLOW_CAPACITY),
-        A, lc = float(FLOW_SUPPLY), uc = float(FLOW_SUPPLY),
+        c = costs, lv = zeros(T, ne), uv = T.(FLOW_CAPACITY),
+        A, lc = T.(FLOW_SUPPLY), uc = T.(FLOW_SUPPLY),
     )
     # every variable has two finite bounds, so the dual residual of `kkt_errors!` is zero
     # whatever the dual iterate: only a tight tolerance brings the objective to the optimum
     algo = PDLP(
-        Float64, Int, SparseMatrixCSC;
-        backend = nothing, termination_reltol = 1.0e-8, record_error_history = false,
+        T, Int, SparseMatrixCSC;
+        backend = nothing, kkt_type = Float64, termination_reltol = reltol,
+        record_error_history = false,
     )
     # TODO: preprocessing and initialization need the sparse matrix on the host, for the
     # scalings and for the operator norm behind the step size, although both are known in
@@ -146,9 +150,9 @@ end
     op = Incidence(FLOW_TAIL, FLOW_HEAD, first(D2.diag) .* D1.diag)
     opt = IncidenceTranspose(op)
     rng = StableRNG(0)
-    x, y = randn(rng, ne, batch...), randn(rng, nv, batch...)
-    @test mul!(zeros(nv, batch...), op, x) ≈ milp.A * x
-    @test mul!(zeros(ne, batch...), opt, y) ≈ milp.At * y
+    x, y = randn(rng, T, ne, batch...), randn(rng, T, nv, batch...)
+    @test mul!(zeros(T, nv, batch...), op, x) ≈ milp.A * x
+    @test mul!(zeros(T, ne, batch...), opt, y) ≈ milp.At * y
     # TODO: `MILP` only receives products through its fields `A` and `At`, and preprocessing
     # needs matrices there, hence this replacement after the fact
     milp_op = MILP(;
@@ -163,12 +167,13 @@ end
 
     # the status covers all instances of a batch
     @test termination_status(state_r.stats) == MOI.OPTIMAL
+    @test Reactant.unwrapped_eltype(state_r.stats.err.primal) == Float64
     @test unwrap(state_r.stats.kkt_passes) == state.stats.kkt_passes
     # a scatter adds the arcs of a node in another order than a product by rows of the
     # sparse matrix, so the iterates agree to rounding and not bit for bit
-    @test unwrap(state_r.sol.x) ≈ state.sol.x rtol = 1.0e-8
-    @test unwrap(state_r.sol.y) ≈ state.sol.y rtol = 1.0e-8
+    @test unwrap(state_r.sol.x) ≈ state.sol.x rtol = sqrt(eps(T))
+    @test unwrap(state_r.sol.y) ≈ state.sol.y rtol = sqrt(eps(T))
     # the first instance of the batch has the costs of the optimal value
     flow = D2.diag .* unwrap(state_r.sol.x) ./ transpose(bound_scale)
-    @test first(objective_value(flow, milp_init)) ≈ FLOW_OPTIMUM rtol = 1.0e-6
+    @test first(objective_value(flow, milp_init)) ≈ FLOW_OPTIMUM rtol = 100 * reltol
 end

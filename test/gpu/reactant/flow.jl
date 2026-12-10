@@ -141,7 +141,7 @@ end
 
     # the preconditioner scales all columns of an incidence matrix without self loops alike,
     # so the column scaling goes into the row scaling and no array has one entry per arc
-    (; c, c0, lv, uv, lc, uc, D1, D2, int_var) = milp
+    (; c, c0, lv, uv, lc, uc, D1, D2, bound_scale, obj_scale, int_var) = milp
     @test allequal(D2.diag)
     op = Incidence(FLOW_TAIL, FLOW_HEAD, first(D2.diag) .* D1.diag)
     opt = IncidenceTranspose(op)
@@ -151,7 +151,9 @@ end
     @test mul!(zeros(ne, batch...), opt, y) ≈ milp.At * y
     # TODO: `MILP` only receives products through its fields `A` and `At`, and preprocessing
     # needs matrices there, hence this replacement after the fact
-    milp_op = MILP(; c, c0, lv, uv, A = op, At = opt, lc, uc, D1, D2, int_var)
+    milp_op = MILP(;
+        c, c0, lv, uv, A = op, At = opt, lc, uc, D1, D2, bound_scale, obj_scale, int_var,
+    )
 
     solve!(state, milp, algo)
     milp_r = to_rarray(milp_op; track_numbers = true)
@@ -167,6 +169,6 @@ end
     @test unwrap(state_r.sol.x) ≈ state.sol.x rtol = 1.0e-8
     @test unwrap(state_r.sol.y) ≈ state.sol.y rtol = 1.0e-8
     # the first instance of the batch has the costs of the optimal value
-    flow = D2.diag .* unwrap(state_r.sol.x)
+    flow = D2.diag .* unwrap(state_r.sol.x) ./ transpose(bound_scale)
     @test first(objective_value(flow, milp_init)) ≈ FLOW_OPTIMUM rtol = 1.0e-6
 end
